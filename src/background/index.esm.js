@@ -12,32 +12,50 @@ import options from '../common/options.esm.js';
 
 let debug = false; options.debug.whenChange(([ value, ]) => { debug = value; });
 
+// constants
+const classes = {
+	matching: [ 'tst-search:matching', ], // applied to all tabs matching the search
+	hasChild: [ 'tst-search:child-matching', ], // applied to all tabs who have an "offspring" that is `matching` (potentially in addition to `matching` themselves)
+	hidden: /**@type{string[]}*/([ ]), // applied to `.hidden` tabs
+	failed: [ 'tst-search:not-matching', ], // applied to tabs that are neither `matching` nor `hasChild`
+	active: [ 'tst-search:active', ], // applied to a single one of the `matching` tabs
+	searching: [ 'tst-search:searching', ], // applied to all tabs while the search bar is focused
+};
+let cache = /**@type{{ tabs: Tab[] & { byId: Map<number, Tab>, all: Tab[], }, windowId: number, } | null}*/(null);
+const queueClearCache = debounce(() => { cache = null; }, 30e3);
 
 /// setup of/with TST
 
 const onTstError = console.error.bind(console, 'TST error');
 const TST = tstApi({
-	getManifest() { return {
-		name: manifest.name,
-		icons: manifest.icons,
-		style: [ 'miss', 'child', 'hit', 'active', 'custom', ].map(
-			name => options.result.children[name].children.styles.children.map(style => { try {
-				const values = Array.isArray(style.value) ? style.value : [ style.value, ];
-				return typeof style.model.extra.get === 'function' ? style.model.extra.get(...values) : values[0] ? style.model.extra.value : '';
-			} catch (error) { console.error(error); return ''; } }).join('\n')
-		).join('\n')
-		+'\n'+ options.advanced.children.hideHeader.value
-		+'\n'+ String.raw`
-			.tab.${globalThis.CSS.escape(classes.searching[0])} tab-label .label-content::before {
-				content: attr(data-tab-id) ": ";
-			}
-		`,
-		subPanel: {
-			title: manifest.name,
-			url: Runtime.getURL('src/content/embed.html'),
-			initialHeight: '35px', fixedHeight: '35px',
-		},
-	}; },
+	async getManifest() {
+		const supportsShrunkenTabs = await TST.supportsShrunkenTabs();
+		return {
+			name: manifest.name,
+			icons: manifest.icons,
+			style: [ 'miss', 'child', 'hit', 'active', 'custom', ].map(
+				name => options.result.children[name].children.styles.children.map(style => { try {
+					if (style.name === 'hide' && !supportsShrunkenTabs) {
+						// TST 4.0 and later does not support shrinking of tabs due to restrictions of its virtual scrolling implementation.
+						return '';
+					}
+					const values = Array.isArray(style.value) ? style.value : [ style.value, ];
+					return typeof style.model.extra.get === 'function' ? style.model.extra.get(...values) : values[0] ? style.model.extra.value : '';
+				} catch (error) { console.error(error); return ''; } }).join('\n')
+			).join('\n')
+			+'\n'+ options.advanced.children.hideHeader.value
+			+'\n'+ String.raw`
+				.tab.${globalThis.CSS.escape(classes.searching[0])} tab-label .label-content::before {
+					content: attr(data-tab-id) ": ";
+				}
+			`,
+			subPanel: {
+				title: manifest.name,
+				url: Runtime.getURL('src/content/embed.html'),
+				initialHeight: '35px', fixedHeight: '35px',
+			},
+		};
+	},
 	methods: [
 		'get-tree',
 		'scroll',
@@ -49,7 +67,7 @@ const TST = tstApi({
 Object.defineProperty(TST, 'debug', { get() { return debug; }, });
 
 TST.register().catch(() => null) // may very well not be ready yet
-.then(() => TST.isRegistered && TST.methods.removeTabState({ tabs: '*', state: [ ].concat(...Object.values(classes)), }).catch(onTstError));
+.then(() => TST.isRegistered && Promise.all([showAll(), TST.methods.removeTabState({ tabs: '*', state: [ ].concat(...Object.values(classes)), }).catch(onTstError),]));
 options.result.onAnyChange(() => TST.register().catch(notify.error));
 
 /**
@@ -68,17 +86,6 @@ options.result.onAnyChange(() => TST.register().catch(notify.error));
 
 
 /// extension logic
-
-const classes = {
-	matching: [ 'tst-search:matching', ], // applied to all tabs matching the search
-	hasChild: [ 'tst-search:child-matching', ], // applied to all tabs who have an "offspring" that is `matching` (potentially in addition to `matching` themselves)
-	hidden: /**@type{string[]}*/([ ]), // applied to `.hidden` tabs
-	failed: [ 'tst-search:not-matching', ], // applied to tabs that are neither `matching` nor `hasChild`
-	active: [ 'tst-search:active', ], // applied to a single one of the `matching` tabs
-	searching: [ 'tst-search:searching', ], // applied to all tabs while the search bar is focused
-};
-let cache = /**@type{{ tabs: Tab[] & { byId: Map<number, Tab>, all: Tab[], }, windowId: number, } | null}*/(null);
-const queueClearCache = debounce(() => { cache = null; }, 30e3);
 
 /** @typedef {{
     tabId: number;
@@ -159,6 +166,7 @@ async function doSearch({
 
 	// clear previous search on empty term
 	if (!term) {
+		await showAll();
 		TST.methods.removeTabState({ tabs: '*', state: [ ].concat(...Object.values(classes).slice(0, -1/*searching*/)), }).catch(onTstError);
 		return States.set(windowId, { tabId: -1, result: { windowId, inputTerm: '', matches: 0, cleared: true, }, }).result;
 	} term += ''; const inputTerm = term;
@@ -256,11 +264,21 @@ async function doSearch({
 	: -1;
 
 	// apply tab states
+	const shownTabs = [
+		...(result.matching || []),
+		...(!options.result.children.miss.children.styles.children.hide.value && result.failed || []),
+	];
+	const hiddenTabs = [
+		...(options.result.children.miss.children.styles.children.hide.value && result.failed || []),
+		...(result.hidden || []),
+	];
 	(await Promise.all([
 		...Object.keys(classes).map(state => !classes[state].length ? [ ] : [
 			TST.methods.removeTabState({ tabs: (!result[state]?.size ? tabs.all : tabs.all.filter(tab => !result[state].has(tab))).map(_=>_.id), state: classes[state], }),
 			result[state]?.size && TST.methods.addTabState({ tabs: Array.from(result[state], _=>_.id), state: classes[state], }),
 		]).flat(1),
+		browser.tabs.show(Array.from(shownTabs, _=>_.id)),
+		hiddenTabs.length > 0 && browser.tabs.hide(Array.from(hiddenTabs, _=>_.id)),
 		(async () => {
 			collapsed.length && (await Promise.all(collapsed.map(tab => TST.methods.expandTree({ tab: tab.id, }))));
 			scrollTo >= 0 && (await TST.methods.scroll({ tab: scrollTo, }));
@@ -273,9 +291,16 @@ async function doSearch({
 
 } catch (error) { notify.error('Search failed!', error); return { windowId, inputTerm: '', matches: 0, failed: true, }; } }
 
+async function startSearch() { options.search.children.searchByTabIds.value[1] && Promise.all([showAll(), TST.methods.addTabState({ tabs: '*', state: classes.searching, }).catch(onTstError),]); }
+async function stopSearch()  { options.search.children.searchByTabIds.value[1] && Promise.all([showAll(), TST.methods.removeTabState({ tabs: '*', state: classes.searching, }).catch(onTstError),]); }
 
-async function startSearch() { options.search.children.searchByTabIds.value[1] &&    TST.methods.addTabState({ tabs: '*', state: classes.searching, }).catch(onTstError); }
-async function stopSearch()  { options.search.children.searchByTabIds.value[1] && TST.methods.removeTabState({ tabs: '*', state: classes.searching, }).catch(onTstError); }
+async function showAll() {
+	const tabs = await browser.tabs.query({
+		hidden: true,
+		windowId: this?.windowId || (await Windows.getCurrent()).id,
+	});
+	await browser.tabs.show(Array.from(tabs, _=>_.id));
+}
 
 
 async function focusActiveTab({
