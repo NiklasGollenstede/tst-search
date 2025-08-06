@@ -164,7 +164,7 @@ const isBeta = manifest.applications.gecko.id.endsWith('-dev');
 			},
 			clearAfterFocus: {
 				title: 'Clear Search after Switching to Tab',
-				description: `Pressing <code>Ctrl</code>+<code>Enter</code> while the search bar has focus will switch tho the active result (if any).`,
+				description: `Pressing <code>Ctrl</code>+<code>Enter</code> while the search bar has focus will switch to the active result (if any).`,
 				default: false,
 				input: { type: 'boolean', suffix: `Clear search after switching.`, },
 			},
